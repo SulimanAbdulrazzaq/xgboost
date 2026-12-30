@@ -1,0 +1,73 @@
+name: s18-verify
+on: push
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 5
+      - name: Tree under test
+        run: git log -3 --format='%H %T %s'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: |
+          pip install numpy scipy pandas scikit-learn pytest hypothesis pyarrow polars matplotlib cloudpickle joblib graphviz mypy pandas-stubs "ruff==0.16.6" pytest-timeout loky
+          pip freeze | grep -i -E "^(numpy|scipy|pandas|scikit-learn|pytest|ruff|mypy)=="
+      - name: Build libxgboost (CPU)
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build graphviz
+          mkdir build && cd build
+          cmake .. -GNinja
+          ninja
+          ls -la ../lib
+      - name: Import check
+        run: |
+          echo "PYTHONPATH=$PWD/python-package" >> $GITHUB_ENV
+          PYTHONPATH=$PWD/python-package python -c "import xgboost; print(xgboost.__version__, xgboost.__file__)"
+      - name: Demonstration (global NumPy random state after xgboost.cv)
+        if: always()
+        run: |
+          python - <<'PY'
+          import numpy as np
+          import xgboost as xgb
+
+          X = np.random.RandomState(1).rand(60, 4)
+          dm = xgb.DMatrix(X, (X[:, 0] > 0.5).astype(int))
+          params = {"objective": "binary:logistic"}
+
+          np.random.seed(123)
+          before = np.random.rand(3)
+          np.random.seed(123)
+          xgb.cv(params, dm, num_boost_round=2, nfold=3, seed=7)
+          after = np.random.rand(3)
+          print("draws after seed(123), without cv:", before)
+          print("draws after seed(123), with a cv call in between:", after)
+          print("global state unchanged by cv:", bool(np.allclose(before, after)))
+
+          np.random.seed(5)
+          for i in range(3):
+              print("random-search sample", i, np.random.rand())
+              xgb.cv(params, dm, num_boost_round=1, nfold=3)
+          PY
+      - name: Lint (ruff, as in pre-commit)
+        if: always()
+        run: |
+          ruff check --config=python-package/pyproject.toml python-package/xgboost/training.py tests/python/test_basic.py
+          ruff format --check --config=python-package/pyproject.toml python-package/xgboost/training.py tests/python/test_basic.py
+      - name: mypy (python-package, as in CI)
+        if: always()
+        run: mypy --config-file python-package/pyproject.toml python-package/xgboost/training.py
+      - name: New tests
+        if: always()
+        run: python -m pytest -v -s -rxXs tests/python/test_basic.py -k "test_cv_keeps_global_random_state or test_cv_folds_follow_seed"
+      - name: tests/python/test_basic.py
+        if: always()
+        run: python -m pytest -v -rxXs tests/python/test_basic.py
+      - name: Full CPU Python suite (tests/python)
+        if: always()
+        run: python -m pytest -v -rxXs --durations=10 tests/python
